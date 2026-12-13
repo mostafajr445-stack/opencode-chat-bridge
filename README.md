@@ -35,7 +35,7 @@ Bridge ACP-compatible agents such as [OpenCode](https://opencode.ai) and [Ferrum
 
 ![Matrix connector](images/matrix.png)
 
-Supports **E2EE (encrypted rooms)**, image uploads, and integrates with Element and other Matrix clients. Uses native Rust crypto with persistent key storage.
+Supports **E2EE (encrypted rooms)**, two-way image/file attachments, and integrates with Element and other Matrix clients. Uses native Rust crypto with persistent key storage.
 
 ### Slack
 

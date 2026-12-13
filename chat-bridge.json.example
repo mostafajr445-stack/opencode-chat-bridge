@@ -40,7 +40,12 @@
     "allowedUsers": [],
     "formatHtml": false,
     "threadIsolation": true,
-    "respondToThreadReplies": true
+    "respondToThreadReplies": true,
+    "attachments": {
+      "enabled": true,
+      "maxFileBytes": 52428800,
+      "maxFilesPerMessage": 4
+    }
   },
   "mattermost": {
     "enabled": false,

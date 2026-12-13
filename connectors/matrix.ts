@@ -48,9 +48,25 @@ import {
   ToolActivityController,
   shouldShowToolOutput,
   extractImagePaths,
+  extractDocPaths,
   removeImageMarkers,
+  removeDocMarkers,
   sanitizeServerPaths,
+  getSessionDir,
+  ensureSessionDir,
 } from "../src"
+import {
+  extractMatrixAttachments,
+  decryptMatrixFile,
+  encryptMatrixFile,
+  buildMatrixAttachmentFilename,
+  formatAttachmentPrompt,
+  attachmentCaption,
+  mimeTypeForFilename,
+  type MatrixAttachment,
+  type MatrixAttachmentKind,
+  type MatrixEncryptedFile,
+} from "./matrix-media"
 
 // =============================================================================
 // Configuration
@@ -69,6 +85,18 @@ const SESSION_RETENTION_DAYS = parseInt(process.env.SESSION_RETENTION_DAYS || "7
 const THREAD_ISOLATION = config.matrix.threadIsolation
 const ENV_ALLOWED_USERS = parseCsvList(process.env.MATRIX_ALLOWED_USERS)
 const ALLOWED_USERS = ENV_ALLOWED_USERS.length > 0 ? ENV_ALLOWED_USERS : config.matrix.allowedUsers
+
+const UPLOADS_SUBDIR = "uploads"
+const MATRIX_ATTACHMENTS = config.matrix.attachments
+const ATTACHMENTS_ENABLED = MATRIX_ATTACHMENTS?.enabled ?? true
+const MAX_DOWNLOAD_BYTES = Math.max(
+  1,
+  MATRIX_ATTACHMENTS?.maxFileBytes ?? 50 * 1024 * 1024
+)
+const MAX_ATTACHMENTS_PER_MESSAGE = Math.max(
+  1,
+  MATRIX_ATTACHMENTS?.maxFilesPerMessage ?? 4
+)
 
 // Storage paths
 const STORAGE_PATH = process.env.MATRIX_STORAGE_PATH ||
@@ -109,6 +137,14 @@ import { resolveMatrixAccessToken, writePrivateFileAtomically } from "./matrix-a
 interface RoomSession extends BaseSession {
   /** Track the last event ID sent in each thread for m.in_reply_to fallback */
   lastEventIds: Map<string, string>
+}
+
+interface DownloadedMatrixAttachment {
+  localPath: string
+  fileName: string
+  mimeType: string
+  size: number
+  kind: MatrixAttachmentKind
 }
 
 // =============================================================================
@@ -373,24 +409,38 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private async handleRoomMessage(roomId: string, event: any): Promise<void> {
     const message = new MessageEvent(event)
 
-    if (message.messageType !== "m.text") return
+    // Matrix sends one file per message event (m.image / m.file / m.audio /
+    // m.video). Text messages take the old path unchanged.
+    const allAttachments = ATTACHMENTS_ENABLED ? extractMatrixAttachments(event) : []
+    const attachments = allAttachments.slice(0, MAX_ATTACHMENTS_PER_MESSAGE)
+    if (allAttachments.length > attachments.length) {
+      this.logError(
+        `[ATTACH] Skipping ${allAttachments.length - attachments.length} attachment(s): max ${MAX_ATTACHMENTS_PER_MESSAGE} per message`
+      )
+    }
+
+    if (message.messageType !== "m.text" && attachments.length === 0) return
 
     const myUserId = await this.matrix!.getUserId()
     if (message.sender === myUserId) return
     if (!this.isUserAllowed(message.sender)) return
 
     const body = message.textBody.trim()
-    if (!body) return
+    if (!body && attachments.length === 0) return
 
     // Deduplicate events (Matrix sync replays)
     if (this.isDuplicateEvent(event.event_id || `${roomId}:${Date.now()}`)) return
 
     const threadRootEventId = extractThreadRootId(event)
 
+    // Caption-less attachments usually put the filename in `body`; it is
+    // harmless as a prompt and keeps real captions intact.
+    const text = attachments.length > 0 ? attachmentCaption(attachments) : body
+
     const context = normalizeMatrixEventContext({
       roomId,
       sender: message.sender,
-      text: body,
+      text,
       eventId: event.event_id,
       threadRootEventId,
     }, this.threadIsolation)
@@ -405,53 +455,93 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
     // Extract query
     let query = ""
-    const botNameQuery = extractBotNameQuery(body, BOT_NAME)
-    if (body.startsWith(TRIGGER + " ")) {
-      query = body.slice(TRIGGER.length + 1).trim()
-    } else if (body.startsWith(TRIGGER)) {
-      query = body.slice(TRIGGER.length).trim()
-    } else if (body.includes(myUserId)) {
-      query = body.replace(myUserId, "").trim()
+    let explicitlyTriggered = false
+    const botNameQuery = extractBotNameQuery(text, BOT_NAME)
+    if (text.startsWith(TRIGGER + " ")) {
+      query = text.slice(TRIGGER.length + 1).trim()
+      explicitlyTriggered = true
+    } else if (text.startsWith(TRIGGER)) {
+      query = text.slice(TRIGGER.length).trim()
+      explicitlyTriggered = true
+    } else if (text.includes(myUserId)) {
+      query = text.replace(myUserId, "").trim()
+      explicitlyTriggered = true
     } else if (botNameQuery !== null) {
       query = botNameQuery
+      explicitlyTriggered = true
     } else if (isDM) {
-      query = body
+      query = text
     } else if (this.threadIsolation && shouldHandleThreadReply({
       enabled: config.matrix.respondToThreadReplies,
-      text: body,
+      text,
       threadRootEventId,
       trigger: TRIGGER,
       botUserId: myUserId,
     }) && this.sessionManager.has(context.sessionId)) {
       // Implicit thread follow-up
-      query = body
-      this.log(`[THREAD] ${message.sender} in ${context.sessionId}: ${body}`)
+      query = text
+      this.log(`[THREAD] ${message.sender} in ${context.sessionId}: ${text}`)
+    } else if (
+      attachments.length > 0 &&
+      this.threadIsolation &&
+      threadRootEventId &&
+      this.sessionManager.has(context.sessionId)
+    ) {
+      // Caption-less attachment in an active thread: still treat it as a turn
+      query = ""
     } else {
       return
     }
 
     query = query.replace(/^[:\s]+/, "").trim()
-    if (!query) return
 
-    this.log(`[MSG] ${message.sender} in ${context.sessionId}: ${body}`)
+    const attachmentQuery =
+      attachments.length > 0 &&
+      (explicitlyTriggered ||
+        isDM ||
+        (this.threadIsolation && !!threadRootEventId && this.sessionManager.has(context.sessionId)))
+    if (!query && !attachmentQuery) return
+
+    this.log(
+      `[MSG] ${message.sender} in ${context.sessionId}: ${body || "(no text)"}` +
+        (attachments.length > 0 ? ` [${attachments.length} attachment(s)]` : "")
+    )
+
+    // Download files into the session workspace BEFORE the query so the
+    // agent can open them with its normal read tools. Failures are logged and
+    // skipped; they never block text processing.
+    const downloadedAttachments: DownloadedMatrixAttachment[] =
+      attachments.length > 0
+        ? await this.downloadAttachmentsToSession(context.sessionId, attachments)
+        : []
+
+    const originalQuery = query
+    if (downloadedAttachments.length > 0) {
+      const header = formatAttachmentPrompt(downloadedAttachments)
+      if (query) {
+        query = `${header}\n\n${query}`
+      } else {
+        query = `${header}\n\n(User sent a file attachment with no message text. Use the attached tool(s) to examine it.)`
+      }
+    }
 
     await this.stopMirrorForUserActivity(context.sessionId, query, async (text) => {
       await this.sendNoticeReply(context, text)
     })
 
     // Handle commands
-    if (query.startsWith("/")) {
-      const cmdName = query.slice(1).split(" ")[0].toLowerCase()
+    if (originalQuery.startsWith("/")) {
+      const cmdName = originalQuery.slice(1).split(" ")[0].toLowerCase()
       const bridgeCommands = ["status", "clear", "reset", "help", "h", "p", "projects", "s", "sessions", "m", "mirror", "r", "reload", "d", "detach"]
       if (bridgeCommands.includes(cmdName)) {
         const openCodeCommands = existingSession?.client.availableCommands || []
-        await this.handleCommand(context.sessionId, query, async (text) => {
+        await this.handleCommand(context.sessionId, originalQuery, async (text) => {
           await this.sendNoticeReply(context, text)
         }, { openCodeCommands })
         return
       }
 
-      this.log(`[CMD] Forwarding to OpenCode: ${query}`)
+      this.log(`[CMD] Forwarding to OpenCode: ${originalQuery}`)
       if (!this.checkRateLimit(message.sender)) return
       await this.processQuery(context, query)
       return
@@ -459,6 +549,76 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
     if (!this.checkRateLimit(message.sender)) return
     await this.processQuery(context, query)
+  }
+
+  /**
+   * Resolve the per-session `uploads/` directory and download every user-sent
+   * attachment into it. The agent receives the local paths in the prompt.
+   */
+  private async downloadAttachmentsToSession(
+    sessionId: string,
+    attachments: MatrixAttachment[]
+  ): Promise<DownloadedMatrixAttachment[]> {
+    if (attachments.length === 0) return []
+
+    let uploadsDir: string
+    try {
+      const sessionDir = getSessionDir("matrix", sessionId)
+      uploadsDir = path.join(sessionDir, UPLOADS_SUBDIR)
+      ensureSessionDir(uploadsDir)
+    } catch (err) {
+      this.logError(`[ATTACH] Failed to prepare uploads dir for ${sessionId}:`, err)
+      return []
+    }
+
+    const downloaded: DownloadedMatrixAttachment[] = []
+
+    for (const attachment of attachments) {
+      try {
+        if (attachment.size !== undefined && attachment.size > MAX_DOWNLOAD_BYTES) {
+          this.logError(
+            `[ATTACH] Skipping ${attachment.kind} ${attachment.fileName}: ` +
+              `${attachment.size} bytes exceeds the ${MAX_DOWNLOAD_BYTES}-byte limit`
+          )
+          continue
+        }
+
+        const { data } = await this.matrix!.downloadContent(attachment.mxcUrl)
+        const buffer = attachment.encrypted
+          ? decryptMatrixFile(data, attachment.encrypted)
+          : data
+
+        if (buffer.length > MAX_DOWNLOAD_BYTES) {
+          this.logError(
+            `[ATTACH] Skipping ${attachment.kind} ${attachment.fileName}: ` +
+              `downloaded ${buffer.length} bytes exceeds the ${MAX_DOWNLOAD_BYTES}-byte limit`
+          )
+          continue
+        }
+
+        const fileName = buildMatrixAttachmentFilename(attachment)
+        const localPath = path.join(uploadsDir, fileName)
+        fs.writeFileSync(localPath, buffer)
+
+        downloaded.push({
+          localPath,
+          fileName,
+          mimeType: attachment.mimeType,
+          size: buffer.length,
+          kind: attachment.kind,
+        })
+        this.log(
+          `[ATTACH] Downloaded ${attachment.kind} -> ${localPath} (${buffer.length} bytes)`
+        )
+      } catch (err) {
+        this.logError(
+          `[ATTACH] Failed to download ${attachment.kind} ${attachment.fileName}:`,
+          err
+        )
+      }
+    }
+
+    return downloaded
   }
 
   // ---------------------------------------------------------------------------
@@ -607,8 +767,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       session.lastEventIds.set(context.replyThreadRootId, context.eventId)
 
       let attempt = await runAttempt(session)
-      let cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
-      let diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
+      let cleanResponse = sanitizeServerPaths(removeDocMarkers(removeImageMarkers(attempt.responseBuffer)))
+      let diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, sanitizeServerPaths(attempt.responseBuffer))
 
       if (diagnostic?.source === "bridge-capture-lost") {
         this.log(
@@ -617,8 +777,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           `cleanChars=${diagnostic.cleanChars} chunks=${attempt.chunkCount} [${context.sessionId}]`,
         )
         attempt.responseBuffer = attempt.acpResponse
-        cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
-        diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
+        cleanResponse = sanitizeServerPaths(removeDocMarkers(removeImageMarkers(attempt.responseBuffer)))
+        diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, sanitizeServerPaths(attempt.responseBuffer))
       }
 
       if (diagnostic) {
@@ -642,8 +802,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           session.inputChars += query.length
           session.lastEventIds.set(context.replyThreadRootId, context.eventId)
           attempt = await runAttempt(session)
-          cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
-          diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
+          cleanResponse = sanitizeServerPaths(removeDocMarkers(removeImageMarkers(attempt.responseBuffer)))
+          diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, sanitizeServerPaths(attempt.responseBuffer))
 
           if (diagnostic?.source === "bridge-capture-lost") {
             this.log(
@@ -652,8 +812,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
               `cleanChars=${diagnostic.cleanChars} chunks=${attempt.chunkCount} [${context.sessionId}]`,
             )
             attempt.responseBuffer = attempt.acpResponse
-            cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
-            diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
+            cleanResponse = sanitizeServerPaths(removeDocMarkers(removeImageMarkers(attempt.responseBuffer)))
+            diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, sanitizeServerPaths(attempt.responseBuffer))
           }
 
           if (diagnostic) {
@@ -701,8 +861,27 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         }
       }
 
+      // Documents use the doclibrary markers emitted by the agent.
+      const uploadedDocs = new Set<string>()
+      for (const docPath of extractDocPaths(attempt.toolResultsBuffer)) {
+        if (fs.existsSync(docPath)) {
+          this.log(`Uploading document from tool result: ${docPath}`)
+          await this.sendDocumentFromFile(context, docPath)
+          uploadedDocs.add(docPath)
+        }
+      }
+      for (const docPath of extractDocPaths(attempt.responseBuffer)) {
+        if (uploadedDocs.has(docPath)) continue
+        if (fs.existsSync(docPath)) {
+          this.log(`Uploading document from response: ${docPath}`)
+          await this.sendDocumentFromFile(context, docPath)
+        }
+      }
+
       session.outputChars += cleanResponse.length
-      await this.sendReply(context, cleanResponse)
+      if (cleanResponse) {
+        await this.sendReply(context, cleanResponse)
+      }
 
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
       const tools = attempt.toolCallCount > 0
@@ -732,18 +911,64 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   // ---------------------------------------------------------------------------
-  // Image sending (thread-aware)
+  // Media sending (thread-aware, encrypted-room aware)
   // ---------------------------------------------------------------------------
+
+  private async roomIsEncrypted(roomId: string): Promise<boolean> {
+    try {
+      const event = await this.matrix!.getRoomStateEvent(roomId, "m.room.encryption", "")
+      return Boolean(event?.algorithm)
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Upload media, encrypting the bytes first when the room is encrypted.
+   *
+   * Matrix E2EE encrypts event content only; the media repository still stores
+   * whatever bytes we upload. Encrypted rooms therefore need AES-256-CTR
+   * ciphertext plus a `file` descriptor carrying the key and IV.
+   */
+  private async uploadMedia(
+    roomId: string,
+    buffer: Buffer,
+    mimeType: string,
+    fileName: string
+  ): Promise<{ url: string } | { file: MatrixEncryptedFile }> {
+    if (await this.roomIsEncrypted(roomId)) {
+      const payload = encryptMatrixFile(buffer)
+      const mxcUrl = await this.matrix!.uploadContent(
+        payload.ciphertext,
+        "application/octet-stream",
+        fileName
+      )
+      return { file: { ...payload.file, url: mxcUrl } }
+    }
+
+    const mxcUrl = await this.matrix!.uploadContent(buffer, mimeType, fileName)
+    return { url: mxcUrl }
+  }
 
   private async sendImageFromBase64(context: MatrixEventContext, image: ImageContent): Promise<void> {
     try {
       const buffer = Buffer.from(image.data, "base64")
-      const mxcUrl = await this.matrix!.uploadContent(buffer, image.mimeType, image.alt || "image.png")
+      if (buffer.length > MAX_DOWNLOAD_BYTES) {
+        this.logError(`[ATTACH] Image from ACP is too large: ${buffer.length} bytes`)
+        await this.sendReply(context, `[Image: ${image.alt || "too large to upload"}]`)
+        return
+      }
+      const media = await this.uploadMedia(
+        context.roomId,
+        buffer,
+        image.mimeType,
+        image.alt || "image.png"
+      )
 
       const content: any = {
         msgtype: "m.image",
         body: image.alt || "Image",
-        url: mxcUrl,
+        ...media,
         info: { mimetype: image.mimeType, size: buffer.length },
       }
 
@@ -761,7 +986,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         }
       }
 
-      this.log(`Sent image to ${context.roomId}: ${mxcUrl}`)
+      this.log(`Sent image to ${context.roomId}: ${"url" in media ? media.url : media.file.url}`)
     } catch (err) {
       this.logError(`Failed to send image to ${context.roomId}:`, err)
       await this.sendReply(context, `[Image: ${image.alt || "Unable to display"}]`)
@@ -769,21 +994,43 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   private async sendImageFromFile(context: MatrixEventContext, filePath: string): Promise<void> {
+    await this.sendFileFromPath(context, filePath)
+  }
+
+  private async sendDocumentFromFile(context: MatrixEventContext, filePath: string): Promise<void> {
+    await this.sendFileFromPath(context, filePath)
+  }
+
+  private async sendFileFromPath(context: MatrixEventContext, filePath: string): Promise<void> {
     try {
       if (!fs.existsSync(filePath)) {
-        this.logError(`Image file not found: ${filePath}`)
+        this.logError(`File not found: ${filePath}`)
+        return
+      }
+
+      const stat = fs.statSync(filePath)
+      if (!stat.isFile()) {
+        this.logError(`Not a regular file: ${filePath}`)
+        return
+      }
+      if (stat.size > MAX_DOWNLOAD_BYTES) {
+        this.logError(
+          `[ATTACH] Refusing to upload ${filePath}: ${stat.size} bytes exceeds the ${MAX_DOWNLOAD_BYTES}-byte limit`
+        )
         return
       }
 
       const buffer = fs.readFileSync(filePath)
       const fileName = path.basename(filePath)
-      const mxcUrl = await this.matrix!.uploadContent(buffer, "image/png", fileName)
+      const mimeType = mimeTypeForFilename(fileName)
+      const media = await this.uploadMedia(context.roomId, buffer, mimeType, fileName)
 
       const content: any = {
-        msgtype: "m.image",
+        msgtype: mimeType.startsWith("image/") ? "m.image" : "m.file",
         body: fileName,
-        url: mxcUrl,
-        info: { mimetype: "image/png", size: buffer.length },
+        filename: fileName,
+        ...media,
+        info: { mimetype: mimeType, size: buffer.length },
       }
 
       if (this.threadIsolation) {
@@ -800,9 +1047,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         }
       }
 
-      this.log(`Sent image from file to ${context.roomId}: ${mxcUrl}`)
+      this.log(
+        `Sent file to ${context.roomId}: ${"url" in media ? media.url : media.file.url} (${fileName})`
+      )
     } catch (err) {
-      this.logError(`Failed to send image from file to ${context.roomId}:`, err)
+      this.logError(`Failed to send file to ${context.roomId}:`, err)
     }
   }
 }

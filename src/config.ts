@@ -26,6 +26,14 @@ export interface MatrixConfig {
   formatHtml: boolean
   threadIsolation: boolean  // true: per-thread sessions + thread replies, false: per-room
   respondToThreadReplies: boolean // Forward plain replies in active threads
+  attachments: MatrixAttachmentsConfig
+}
+
+export interface MatrixAttachmentsConfig {
+  enabled: boolean
+  /** Maximum bytes per downloaded file (also enforced after decryption). */
+  maxFileBytes: number
+  maxFilesPerMessage: number
 }
 
 export interface MattermostConfig {
@@ -205,6 +213,11 @@ const defaultConfig: ChatBridgeConfig = {
     formatHtml: false,
     threadIsolation: true,  // Per-thread sessions by default
     respondToThreadReplies: true,
+    attachments: {
+      enabled: true,
+      maxFileBytes: 50 * 1024 * 1024,
+      maxFilesPerMessage: 4,
+    },
   },
   mattermost: {
     enabled: false,

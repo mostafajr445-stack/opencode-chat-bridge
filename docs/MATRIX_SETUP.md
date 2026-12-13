@@ -100,7 +100,9 @@ The bot will auto-join rooms when invited.
 
 1. In Element, click "+" > "New Room"
 2. Name it "OpenCode Test"
-3. **Important:** Make it **not encrypted** (easier for bots)
+3. **Encryption is supported.** An unencrypted room is easier to debug if the
+   bot cannot receive room keys, but encrypted rooms work once the bot device
+   has keys.
 4. Invite your bot: `@my-opencode-bot:matrix.org`
 
 The bot should join automatically and you'll see in the logs:
@@ -157,6 +159,52 @@ configured bot name, or mention, disable implicit thread follow-ups:
 ```
 
 Direct messages remain trigger-free.
+
+### File attachments
+
+The Matrix connector handles media in both directions.
+
+**Incoming (you → agent):**
+
+- Send an image, PDF, archive, audio or video file in a **DM**, or inside an
+  **active thread**. The bot downloads it into the session's `uploads/`
+  directory and gives the agent the absolute path.
+- In a busy room, add the trigger as the file caption (for example
+  `!oc summarise this`). A bare file in the main room is ignored so bots do
+  not grab every attachment shared by other people.
+- Encrypted rooms are supported: Matrix media is decrypted and its SHA-256
+  hash is verified before the agent sees it.
+
+**Outgoing (agent → you):**
+
+- Images returned by tools or included in the response are uploaded as
+  `m.image` events.
+- Documents are uploaded as `m.file` events when the response or tool output
+  contains a doclibrary marker:
+
+  ```
+  [DOCLIBRARY_DOC]/absolute/path/to/report.pdf[/DOCLIBRARY_DOC]
+  ```
+
+- In encrypted rooms, outgoing media is encrypted with AES-256-CTR and sent as
+  a Matrix `file` descriptor, so the homeserver only stores ciphertext.
+
+Limits and toggles live in `chat-bridge.json`:
+
+```json
+{
+  "matrix": {
+    "attachments": {
+      "enabled": true,
+      "maxFileBytes": 52428800,
+      "maxFilesPerMessage": 4
+    }
+  }
+}
+```
+
+The 50 MB default is deliberately below the common Matrix media-repo limit.
+Raise `maxFileBytes` only if your homeserver accepts larger uploads.
 
 ### Commands
 
